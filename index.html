@@ -172,7 +172,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       </div>
       <div class="set-group">
         <h3>⏱ Paycheck Adjustments</h3>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Worked a short (or long) week? Set that check's hours and the forecast adjusts that payday's take-home.</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Deposit different than usual? Set that check's actual direct deposit amount and the forecast adjusts.</div>
         <div id="payAdjList" style="display:flex;flex-direction:column;gap:8px"></div>
         <div class="rowflex" style="margin-top:8px">
           <button class="btn" id="addPayAdjBtn">+ Adjust a paycheck</button>
@@ -271,6 +271,12 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     <div class="grid2" id="b_late_row" style="display:none">
       <div class="field"><label>Grace days</label><input id="b_grace" inputmode="numeric" value="0"></div>
       <div class="field"><label>Late fee ($)</label><input id="b_latefee" inputmode="decimal" value="0"></div>
+    </div>
+    <div id="b_skip_sec" style="margin-top:10px">
+      <div class="field"><label>Skip payments (one occurrence per date)</label>
+        <div id="b_skip_list" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+      <div class="rowflex" style="margin-top:8px"><button class="btn" id="b_skip_add" type="button">+ Add skip date</button></div>
     </div>
   </div>
   <div class="btnrow"><button class="btn ghost" id="billCancel">Cancel</button><button class="btn good" id="billSave">Save</button></div>
@@ -535,6 +541,53 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     return out;
   }
 
+  // Normalize the pay_amount_overrides map: { "YYYY-MM-DD": net deposit $ }.
+  // Lenient: numeric strings OK; bad keys / non-numeric / negative values dropped.
+  function normalizeAmountOverrides(ov) {
+    var out = {};
+    if (ov && typeof ov === 'object' && !Array.isArray(ov)) {
+      for (var k in ov) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
+        var ds = parseDate(k);
+        if (ds === null || isoDate(ds) !== k) continue;
+        var a = parseFloat(ov[k]);
+        if (isFinite(a) && a >= 0) out[k] = a;
+      }
+    }
+    return out;
+  }
+
+  // Normalize a bill's skip_dates list: ["YYYY-MM-DD", ...] occurrence dates
+  // to skip entirely. Lenient: non-array -> []; non-string / invalid dates
+  // dropped; duplicates removed; sorted.
+  function normalizeSkipDates(sd) {
+    var out = [], seen = {};
+    if (Array.isArray(sd)) {
+      for (var i = 0; i < sd.length; i++) {
+        var k = sd[i];
+        if (typeof k !== 'string') continue;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
+        var ds = parseDate(k);
+        if (ds === null || isoDate(ds) !== k) continue;
+        if (!seen[k]) { seen[k] = 1; out.push(k); }
+      }
+    }
+    out.sort();
+    return out;
+  }
+
+  // True when this bill occurrence (due on dueSerial) is skipped: its due
+  // date OR its (possibly late-deferred) first payment date is in skip_dates.
+  // Pure (no side effects); shared by the daily loop and the payday lookahead.
+  function isSkipped(bill, dueSerial, paydates) {
+    if (bill.type !== 'Expense') return false;
+    var sk = bill.skip_dates;
+    if (!sk || !sk.length) return false;
+    if (sk.indexOf(isoDate(dueSerial)) >= 0) return true;
+    var fi = firstDateInfo(bill, dueSerial, paydates);
+    return sk.indexOf(isoDate(fi.firstDate)) >= 0;
+  }
+
   // "32" for 32, "37.5" for 37.5 — for the [Xh/wk adjusted] payday note
   function fmtHours(h) {
     return String(Math.round(h * 100) / 100);
@@ -559,6 +612,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     if (!('grace_days' in c)) c.grace_days = 0;
     if (!('late_fee' in c)) c.late_fee = 0.0;
     if (!('smart_split' in c)) c.smart_split = false;
+    if (!('skip_dates' in c)) c.skip_dates = [];
+    else c.skip_dates = normalizeSkipDates(c.skip_dates);
     if (c.freq === 'Per Check') c.due_day = 1; // due_day is meaningless for Per Check
     if (c.amount === undefined) c.amount = 0.0;
     if (c.total_debt === undefined) c.total_debt = 0.0;
@@ -686,14 +741,20 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       var isPayday = (cur in paySet);
       if (isPayday) {
         var ovKey = isoDate(cur);
-        var overridden = o.payOverrides && o.payOverrides[ovKey] != null;
+        // Paycheck precedence: (1) direct deposit amount override (exact —
+        // no tax math, it IS the deposit); (2) legacy hours override;
+        // (3) normal derived pay.
+        var amtOv = (o.payAmountOverrides && o.payAmountOverrides[ovKey] != null)
+          ? o.payAmountOverrides[ovKey] : null;
+        var overridden = amtOv == null && o.payOverrides && o.payOverrides[ovKey] != null;
         var paydayHours = overridden ? o.payOverrides[ovKey] : curHours;
         var gross = curRate * paydayHours * ((freq === 'Bi-Weekly' || freq === 'Semi-Monthly') ? 2 : 1);
-        var net = gross * (1 - taxRate / 100);
+        var net = amtOv != null ? amtOv : gross * (1 - taxRate / 100);
         bucket += net;
         if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
         dayLog.push(' 💸 PAYDAY (+$' + net.toFixed(2) + ')' +
-          (overridden ? ' [' + fmtHours(paydayHours) + 'h/wk adjusted]' : ''));
+          (amtOv != null ? ' [deposit adjusted]' :
+            (overridden ? ' [' + fmtHours(paydayHours) + 'h/wk adjusted]' : '')));
         acted = true;
       }
 
@@ -729,6 +790,16 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       for (var bi = 0; bi < bills.length; bi++) {
         var bill = bills[bi];
         if (!isBillDueOnDate(bill, cur, paySet)) continue;
+        // Skip-a-payment: the whole occurrence (all split/smart parts, no
+        // late fee) is skipped when its due date or first payment date is
+        // listed. Checked before the paid flag and before any deferral/fee
+        // logic; the paid flag is left untouched for the next occurrence.
+        if (isSkipped(bill, cur, paydates)) {
+          if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
+          dayLog.push(' ⏭️ Skipped ' + bill.name);
+          acted = true;
+          continue;
+        }
         if (paidSkips[bi]) {
           paidSkips[bi] = false;
           if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
@@ -814,6 +885,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
             var qb = bills[qi];
             if (!isBillDueOnDate(qb, cd, paySet)) continue;
             if (simSkips[qi]) { simSkips[qi] = false; continue; }
+            // Skipped occurrences reserve nothing in the lookahead either.
+            if (isSkipped(qb, cd, paydates)) continue;
             if (qb.type === 'Income') {
               simBucket += num(qb.amount, 0);
             } else if (isSmartSplit(qb)) {
@@ -995,7 +1068,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       simStartSerial: simStart ? parseDate(simStart) : null,
       payFreq: p.pay_freq || 'Bi-Weekly',
       savApy: num(p.sav_apy, 4.5),
-      payOverrides: normalizeOverrides(p.pay_overrides)
+      payOverrides: normalizeOverrides(p.pay_overrides),
+      payAmountOverrides: normalizeAmountOverrides(p.pay_amount_overrides)
     };
   }
 
@@ -1082,6 +1156,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     ymd: ymd, isoWeekday: isoWeekday, actualDueDate: actualDueDate,
     isBillDueOnDate: isBillDueOnDate, generatePaydates: generatePaydates,
     normalizeBills: normalizeBills, normalizeOverrides: normalizeOverrides,
+    normalizeAmountOverrides: normalizeAmountOverrides,
+    normalizeSkipDates: normalizeSkipDates,
     sortBills: sortBills,
     occurrenceParts: occurrenceParts,
     runSimulation: runSimulation, optsFromProfile: optsFromProfile, runBoth: runBoth,
@@ -1111,7 +1187,7 @@ function defaultProfile() {
     timeline: '3 Months',
     trans_active: false, trans_date: '', trans_std: '', trans_cmp: '', trans_hrs: '',
     is_dark_mode: true, bills: [],
-    pay_overrides: {}, condense_log: true
+    pay_overrides: {}, pay_amount_overrides: {}, condense_log: true
   };
 }
 function loadStore() {
@@ -1182,7 +1258,7 @@ function updateTransBtn() {
   } else { b.textContent = '+ Add Job Transition'; b.className = 'btn primary'; }
 }
 
-/* ---------- paycheck adjustments (per-payday hours overrides) ---------- */
+/* ---------- paycheck adjustments (per-payday direct deposit amounts) ---------- */
 function paydaySerialsForProfile() {
   var p = P();
   var totalDays = E.TIME_MAP[p.timeline] || 90;
@@ -1191,25 +1267,48 @@ function paydaySerialsForProfile() {
   if (np == null) np = E.todaySerial();
   return E.generatePaydates(startSerial, totalDays, p.pay_freq || 'Bi-Weekly', np);
 }
+/* ---------- paycheck adjustments (per-payday direct deposit amounts) ---------- */
+// Normal net pay for a check from the profile's standard values (used to
+// prefill new adjustments and to show a legacy hours override's equivalent).
+function normalNetPay() {
+  var p = P();
+  var weeks = (p.pay_freq === 'Bi-Weekly' || p.pay_freq === 'Semi-Monthly') ? 2 : 1;
+  return num(p.std_rate, 0) * num(p.hours, 0) * weeks * (1 - num(p.tax_rate, 0) / 100);
+}
+function amountFromLegacyHours(h) {
+  var p = P();
+  var weeks = (p.pay_freq === 'Bi-Weekly' || p.pay_freq === 'Semi-Monthly') ? 2 : 1;
+  return num(p.std_rate, 0) * num(h, 0) * weeks * (1 - num(p.tax_rate, 0) / 100);
+}
 function renderPayAdj() {
   var p = P();
   if (!p.pay_overrides || typeof p.pay_overrides !== 'object') p.pay_overrides = {};
+  if (!p.pay_amount_overrides || typeof p.pay_amount_overrides !== 'object') p.pay_amount_overrides = {};
   var list = $('payAdjList');
   if (!list) return;
   list.innerHTML = '';
-  var keys = Object.keys(p.pay_overrides).sort();
+  // Merged view: amount overrides plus legacy hours-only overrides (shown
+  // at their computed equivalent amount; saving one migrates it to an
+  // amount override).
+  var seen = {}, keys = [];
+  Object.keys(p.pay_amount_overrides).forEach(function (k) { if (!seen[k]) { seen[k] = 1; keys.push(k); } });
+  Object.keys(p.pay_overrides).forEach(function (k) { if (!seen[k]) { seen[k] = 1; keys.push(k); } });
+  keys.sort();
   if (!keys.length) {
-    list.innerHTML = '<div style="font-size:13px;color:var(--muted)">No adjustments — every check uses your normal hours.</div>';
+    list.innerHTML = '<div style="font-size:13px;color:var(--muted)">No adjustments — every check uses your normal take-home.</div>';
     return;
   }
   keys.forEach(function (k) {
+    var isLegacy = !(k in p.pay_amount_overrides) && (k in p.pay_overrides);
+    var shown = isLegacy ? amountFromLegacyHours(p.pay_overrides[k]) : p.pay_amount_overrides[k];
     var row = document.createElement('div');
     row.className = 'adjrow';
     row.innerHTML =
       '<input type="date" value="' + esc(k) + '" aria-label="Payday date">' +
-      '<input class="adjhrs" inputmode="decimal" placeholder="hrs/wk" value="' + esc(String(p.pay_overrides[k])) + '" aria-label="Hours per week">' +
+      '<input class="adjhrs" inputmode="decimal" placeholder="Deposit $" value="' + esc(String(Math.round(shown * 100) / 100)) + '" aria-label="Direct deposit amount"' +
+      (isLegacy ? ' title="From a legacy hours override — saving converts it to a deposit amount"' : '') + '>' +
       '<button class="btn danger" aria-label="Remove adjustment">✕</button>';
-    var dateIn = row.children[0], hrsIn = row.children[1], del = row.children[2];
+    var dateIn = row.children[0], amtIn = row.children[1], del = row.children[2];
     dateIn.addEventListener('change', function () {
       var nk = dateIn.value.trim();
       var nds = /^\d{4}-\d{2}-\d{2}$/.test(nk) ? E.parseDate(nk) : null;
@@ -1219,19 +1318,20 @@ function renderPayAdj() {
       if (paydaySerialsForProfile().indexOf(E.parseDate(nk)) < 0)
         toast('⚠️ ' + nk + ' is not a payday in this timeline — saved anyway');
       if (nk !== k) {
-        var v = p.pay_overrides[k];
-        delete p.pay_overrides[k];
-        p.pay_overrides[nk] = v;
+        if (k in p.pay_amount_overrides) { p.pay_amount_overrides[nk] = p.pay_amount_overrides[k]; delete p.pay_amount_overrides[k]; }
+        if (k in p.pay_overrides) { p.pay_overrides[nk] = p.pay_overrides[k]; delete p.pay_overrides[k]; }
       }
       saveStore(); recalc(); renderPayAdj();
     });
-    hrsIn.addEventListener('change', function () {
-      var h = parseFloat(hrsIn.value);
-      if (!(h >= 0 && h <= 168)) { toast('Hours must be between 0 and 168'); renderPayAdj(); return; }
-      p.pay_overrides[k] = h;
+    amtIn.addEventListener('change', function () {
+      var a = parseFloat(amtIn.value);
+      if (!(a >= 0 && isFinite(a))) { toast('Deposit amount must be $0 or more'); renderPayAdj(); return; }
+      p.pay_amount_overrides[k] = Math.round(a * 100) / 100;
+      delete p.pay_overrides[k]; // migrate any legacy hours override for this date
       saveStore(); recalc(); renderPayAdj();
     });
     del.addEventListener('click', function () {
+      delete p.pay_amount_overrides[k];
       delete p.pay_overrides[k];
       saveStore(); recalc(); renderPayAdj();
     });
@@ -1241,18 +1341,19 @@ function renderPayAdj() {
 function addPayAdjustment() {
   var p = P();
   if (!p.pay_overrides || typeof p.pay_overrides !== 'object') p.pay_overrides = {};
+  if (!p.pay_amount_overrides || typeof p.pay_amount_overrides !== 'object') p.pay_amount_overrides = {};
   var pds = paydaySerialsForProfile().slice().sort(function (a, b) { return a - b; });
   var today = E.todaySerial();
   var pick = null;
   for (var i = 0; i < pds.length; i++) {
     var key = E.isoDate(pds[i]);
-    if (pds[i] >= today && !(key in p.pay_overrides)) { pick = key; break; }
+    if (pds[i] >= today && !(key in p.pay_amount_overrides) && !(key in p.pay_overrides)) { pick = key; break; }
   }
   if (pick == null && pds.length) pick = E.isoDate(pds[pds.length - 1]);
   if (pick == null) { toast('No paydays in this timeline'); return; }
-  p.pay_overrides[pick] = num(p.hours, 40);
+  p.pay_amount_overrides[pick] = Math.round(normalNetPay() * 100) / 100;
   saveStore(); recalc(); renderPayAdj();
-  toast('Adjustment added for ' + pick + ' — set the hours');
+  toast('Adjustment added for ' + pick + ' — set the deposit amount');
 }
 
 /* ---------- simulation ---------- */
@@ -1319,10 +1420,13 @@ function splitLateBadges(b) {
     tip.push('late up to ' + gd + ' days');
     if (fee > 0) tip.push('$' + fee.toFixed(2).replace(/\.00$/, '') + ' fee');
   }
+  var skips = Array.isArray(b.skip_dates) ? b.skip_dates : [];
+  if (skips.length) tip.push('skips: ' + skips.join(', '));
   if (!tip.length) return '';
   var t = esc(tip.join(' · '));
   if (n > 1) out += ' <span class="badge' + (smart ? ' smart' : '') + '" title="' + t + '">÷' + n + (smart ? '~' : '') + '</span>';
   if (b.allow_late) out += ' <span class="badge late" title="' + t + '">late</span>';
+  if (skips.length) out += ' <span class="badge" title="' + t + '">⏭️×' + skips.length + '</span>';
   return out;
 }
 function renderBills() {
@@ -1392,7 +1496,7 @@ var KW = [
   ['SNOWBALL:', 'var(--orange)'], ['PAYDAY', 'var(--purple)'],
   ['Received', 'var(--teal)'], ['to savings', 'var(--teal)'], ['Swept', 'var(--teal)'],
   ['EMERGENCY PULL:', 'var(--red)'], ['ERASED!', 'var(--yellow)'],
-  ['(Already Logged)', 'var(--muted)'], ['Paid', '#DC143C']
+  ['(Already Logged)', 'var(--muted)'], ['Skipped', 'var(--yellow)'], ['Paid', '#DC143C']
 ];
 function colorize(line) {
   var h = esc(line);
@@ -1603,7 +1707,8 @@ function exportProfileJSON() {
     trans_cmp: p.trans_cmp !== '' && p.trans_cmp != null ? num(p.trans_cmp, 0) : '',
     trans_hrs: p.trans_hrs !== '' && p.trans_hrs != null ? num(p.trans_hrs, 0) : '',
     is_dark_mode: !!p.is_dark_mode, bills: p.bills || [],
-    pay_overrides: p.pay_overrides || {}, condense_log: p.condense_log !== false
+    pay_overrides: p.pay_overrides || {}, pay_amount_overrides: p.pay_amount_overrides || {},
+    condense_log: p.condense_log !== false
   };
   Object.keys(p).forEach(function (k) { if (!(k in out)) out[k] = p[k]; }); // round-trip extras
   download(JSON.stringify(out, null, 4), store.active, 'application/json');
@@ -1616,6 +1721,7 @@ function importProfileJSON(obj) {
   var d = Object.assign(defaultProfile(), obj); // keep any extra keys (e.g. sidebar_width)
   d.bills = E.normalizeBills(obj.bills);
   d.pay_overrides = E.normalizeOverrides(obj.pay_overrides);
+  d.pay_amount_overrides = E.normalizeAmountOverrides(obj.pay_amount_overrides);
   if (typeof d.condense_log !== 'boolean') d.condense_log = true;
   var name = prompt('Profile name:', 'Imported_Forecast.json') || 'Imported_Forecast.json';
   name = name.trim();
@@ -1635,8 +1741,43 @@ document.querySelectorAll('.modal-back').forEach(function (m) {
 });
 
 var editingBill = null; // null = new
+var editingSkips = []; // skip_dates being edited in the bill modal
+function validSkipDate(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return false;
+  var ds = E.parseDate(s);
+  return ds !== null && E.isoDate(ds) === s;
+}
+function renderSkipList() {
+  var list = $('b_skip_list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!editingSkips.length) {
+    list.innerHTML = '<div style="font-size:13px;color:var(--muted)">No skipped payments — every occurrence pays as scheduled.</div>';
+    return;
+  }
+  editingSkips.forEach(function (d, i) {
+    var row = document.createElement('div');
+    row.className = 'adjrow';
+    row.innerHTML =
+      '<input type="date" value="' + esc(d) + '" aria-label="Skip date">' +
+      '<button class="btn danger" aria-label="Remove skip date">✕</button>';
+    var dateIn = row.children[0], del = row.children[1];
+    dateIn.addEventListener('change', function () {
+      var nk = dateIn.value.trim();
+      if (!validSkipDate(nk)) { toast('Enter a valid date (YYYY-MM-DD)'); renderSkipList(); return; }
+      editingSkips[i] = nk;
+      renderSkipList();
+    });
+    del.addEventListener('click', function () {
+      editingSkips.splice(i, 1);
+      renderSkipList();
+    });
+    list.appendChild(row);
+  });
+}
 function openBillModal(bill) {
   editingBill = bill || null;
+  editingSkips = bill && Array.isArray(bill.skip_dates) ? E.normalizeSkipDates(bill.skip_dates) : [];
   $('billModalTitle').textContent = bill ? 'Edit Item' : 'Add Item';
   $('b_name').value = bill ? bill.name : 'New Item';
   $('b_type').value = bill ? bill.type : 'Expense';
@@ -1653,6 +1794,7 @@ function openBillModal(bill) {
   $('b_latefee').value = bill && bill.late_fee != null ? bill.late_fee : 0;
   updateBillModalDue(bill ? bill.due_day : 1);
   updateBillModalExtras();
+  renderSkipList();
   openModal('billModal');
 }
 function updateBillModalExtras() {
@@ -1734,8 +1876,10 @@ function saveBillModal() {
     var gd = parseInt($('b_grace').value, 10);
     bill.grace_days = isNaN(gd) || gd < 0 ? 0 : gd;
     bill.late_fee = Math.max(0, num($('b_latefee').value, 0));
+    bill.skip_dates = E.normalizeSkipDates(editingSkips);
   } else {
     bill.split_parts = 1; bill.allow_late = false; bill.grace_days = 0; bill.late_fee = 0; bill.smart_split = false;
+    bill.skip_dates = [];
   }
   if (!editingBill) p.bills.push(bill);
   closeModal('billModal'); saveStore(); recalc();
@@ -1818,6 +1962,10 @@ function init() {
   $('b_late').addEventListener('change', updateBillModalExtras);
   $('b_split').addEventListener('input', updateBillModalExtras);
   $('billSave').addEventListener('click', saveBillModal);
+  $('b_skip_add').addEventListener('click', function () {
+    editingSkips.push(todayISO());
+    renderSkipList();
+  });
   $('billCancel').addEventListener('click', function () { closeModal('billModal'); });
 
   $('realityBtn').addEventListener('click', function () { $('r_amt').value = ''; openModal('realityModal'); });
