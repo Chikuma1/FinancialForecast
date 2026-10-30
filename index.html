@@ -796,7 +796,13 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
         // logic; the paid flag is left untouched for the next occurrence.
         if (isSkipped(bill, cur, paydates)) {
           if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
-          dayLog.push(' ⏭️ Skipped ' + bill.name);
+          // Render the payment itself (struck through at display time): the
+          // amount that would have been paid — debt bills capped at remaining
+          // debt, like payPart; split/smart occurrences show the full total.
+          var skTdebt = num(bill.total_debt, 0);
+          var skRem = skTdebt > 0 ? (debts[bi] || 0) : 999999;
+          var skAmt = Math.min(num(bill.amount, 0), skRem);
+          dayLog.push(' ⏭️ Skipped ' + bill.name + ': $' + skAmt.toFixed(2));
           acted = true;
           continue;
         }
@@ -1500,6 +1506,19 @@ var KW = [
 ];
 function colorize(line) {
   var h = esc(line);
+  // Skipped payments: yellow "Skipped" verb (where "Paid" would be) and the
+  // payment text struck through. The condensed view may append a date
+  // suffix after the amount; leave that suffix unstyled.
+  var skPre = ' ⏭️ Skipped ';
+  if (h.indexOf(skPre) === 0) {
+    var skSufM = h.match(/ \([A-Z][a-z]{2} \d{1,2}\)$/);
+    var skSuf = skSufM ? skSufM[0] : '';
+    var skBody = h.slice(skPre.length, h.length - skSuf.length);
+    if (skBody && /: \$\d+\.\d{2}$/.test(skBody)) {
+      return ' ⏭️ <span style="color:var(--yellow);font-weight:bold">Skipped</span> <s>' +
+        skBody + '</s>' + skSuf;
+    }
+  }
   KW.forEach(function (kv) {
     var k = kv[0], c = kv[1];
     var ek = esc(k);
