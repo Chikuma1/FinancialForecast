@@ -90,6 +90,7 @@ table.bills tr:last-child td { border-bottom:none; }
 .badge { display:inline-block; padding:1px 7px; margin-left:6px; border-radius:20px; font-size:11px; font-weight:bold;
   background:rgba(255,209,102,.16); color:var(--yellow); border:1px solid rgba(255,209,102,.4); white-space:nowrap; }
 .badge.late { background:rgba(240,108,0,.14); color:var(--orange); border-color:rgba(240,108,0,.4); }
+.badge.paidoff { background:rgba(3,176,128,.16); color:var(--teal); border-color:rgba(3,176,128,.45); }
 .toolbar { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; align-items:center;}
 .toolbar .spacer{flex:1;}
 .logtabs { display:flex; gap:6px; margin-bottom:8px; align-items:center; flex-wrap:wrap;}
@@ -284,6 +285,16 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       </div>
       <div id="b_sskip_warn" style="display:none;font-size:13px;color:var(--yellow);margin-top:6px"></div>
       <div class="rowflex" style="margin-top:8px"><button class="btn" id="b_sskip_add" type="button">+ Add snowball skip date</button></div>
+    </div>
+    <div id="b_paidoff_sec" style="margin-top:10px">
+      <div class="field"><label>Paid off early on (debt ends, snowball redirects)</label>
+        <div class="adjrow">
+          <input type="date" id="b_paidoff" aria-label="Paid off early date">
+          <button class="btn" id="b_paidoff_clear" type="button">Clear</button>
+        </div>
+      </div>
+      <div style="font-size:13px;color:var(--muted)">Already paid in real life — no money leaves checking on this date. Scheduled payments and snowball extras to this debt stop from that date, and the snowball moves to the next debt.</div>
+      <div id="b_paidoff_note" style="display:none;font-size:13px;color:var(--yellow);margin-top:6px"></div>
     </div>
   </div>
   <div class="btnrow"><button class="btn ghost" id="billCancel">Cancel</button><button class="btn good" id="billSave">Save</button></div>
@@ -587,6 +598,24 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
   // match PAYDAY dates and only exclude the bill from the snowball extra.
   function normalizeSkipSnowballDates(sd) { return normalizeSkipDates(sd); }
 
+  // Normalize a bill's paid_off_date: "YYYY-MM-DD" or null. Strict real
+  // calendar date; missing / non-string / impossible dates -> null.
+  function normalizePaidOffDate(v) {
+    if (typeof v !== 'string') return null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+    var ds = parseDate(v);
+    if (ds === null || isoDate(ds) !== v) return null;
+    return v;
+  }
+
+  // Payoff day-serial for a bill, or null. Only Expense bills carrying a
+  // debt balance can be paid off early.
+  function paidOffSerial(bill) {
+    if (bill.type !== 'Expense' || !(num(bill.total_debt, 0) > 0)) return null;
+    var v = normalizePaidOffDate(bill.paid_off_date);
+    return v === null ? null : parseDate(v);
+  }
+
   // True when this bill occurrence (due on dueSerial) is skipped: its due
   // date OR its (possibly late-deferred) first payment date is in skip_dates.
   // Pure (no side effects); shared by the daily loop and the payday lookahead.
@@ -627,6 +656,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     else c.skip_dates = normalizeSkipDates(c.skip_dates);
     if (!('skip_snowball_dates' in c)) c.skip_snowball_dates = [];
     else c.skip_snowball_dates = normalizeSkipSnowballDates(c.skip_snowball_dates);
+    c.paid_off_date = normalizePaidOffDate(c.paid_off_date);
     if (c.freq === 'Per Check') c.due_day = 1; // due_day is meaningless for Per Check
     if (c.amount === undefined) c.amount = 0.0;
     if (c.total_debt === undefined) c.total_debt = 0.0;
@@ -692,10 +722,14 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     var transActive = !!o.transActive, transDate = o.transDateSerial;
     if (transActive && transDate == null) transActive = false; // mirrors Python's try/except fallback
 
-    var debts = {}, bucketsBal = {}, paidSkips = {};
+    var debts = {}, bucketsBal = {}, paidSkips = {}, paidOff = {};
     for (var i = 0; i < bills.length; i++) {
       var b = bills[i];
+      paidOff[i] = paidOffSerial(b);
       if (b.type === 'Expense' && num(b.total_debt, 0) > 0) debts[i] = num(b.total_debt, 0);
+      // Paid off before the window opens: debt is zero from the start
+      // (no log line — the payoff date is outside the simulation).
+      if (paidOff[i] !== null && paidOff[i] < startSerial && debts[i] !== undefined) debts[i] = 0;
       if (b.type === 'Bucket') bucketsBal[i] = num(b.total_debt, 0);
       paidSkips[i] = !!b.paid;
     }
@@ -720,6 +754,19 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
         curRate = tRate; curHours = transHrs;
         dayLog.push('\n' + fmtDate(cur, true) + ': 🚀 JOB TRANSITION! New Rate: $' + pyFloat(curRate) + '/hr');
         acted = true;
+      }
+
+      // Paid off early: an EXTERNAL payoff (already paid in real life), so
+      // no checking deduction — the remaining debt simply ends today.
+      // Processed before interest accrual (none accrues on/after this date)
+      // and before any payday allocation (snowball redirects same-check).
+      for (var poi = 0; poi < bills.length; poi++) {
+        if (paidOff[poi] !== null && paidOff[poi] === cur) {
+          debts[poi] = 0;
+          if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
+          dayLog.push(' 🎉 ' + bills[poi].name + ' PAID OFF EARLY');
+          acted = true;
+        }
       }
 
       for (var di = 0; di < bills.length; di++) {
@@ -774,6 +821,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       // Pay one scheduled bill part (shared by same-day occurrences and carried-over parts).
       // With defaults (n=1) this reproduces the original single-payment path exactly.
       var payPart = function (bi, amount, idx, n) {
+        // Split parts scheduled on/after the payoff date are suppressed.
+        if (paidOff[bi] !== null && cur >= paidOff[bi]) return;
         var pb = bills[bi];
         var tdebt = num(pb.total_debt, 0);
         var rem = tdebt > 0 ? (debts[bi] || 0) : 999999;
@@ -803,6 +852,22 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       for (var bi = 0; bi < bills.length; bi++) {
         var bill = bills[bi];
         if (!isBillDueOnDate(bill, cur, paySet)) continue;
+        // Paid off early: no occurrences on/after the payoff date (one due
+        // ON it is replaced by the payoff). An occurrence due before it but
+        // whose first payment would land on/after it (late deferral, or a
+        // smart split with no installment before it) is suppressed whole.
+        if (paidOff[bi] !== null) {
+          if (cur >= paidOff[bi]) continue;
+          if (firstDateInfo(bill, cur, paydates).firstDate >= paidOff[bi]) continue;
+          if (isSmartSplit(bill)) {
+            var poTargets = smartSchedule(bill, cur, paydates).targets;
+            var poAnyBefore = false;
+            for (var pot = 0; pot < poTargets.length; pot++) {
+              if (poTargets[pot] < paidOff[bi]) { poAnyBefore = true; break; }
+            }
+            if (poTargets.length && !poAnyBefore) continue;
+          }
+        }
         // Skip-a-payment: the whole occurrence (all split/smart parts, no
         // late fee) is skipped when its due date or first payment date is
         // listed. Checked before the paid flag and before any deferral/fee
@@ -872,6 +937,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           }
           for (var oi = 0; oi < occ.parts.length; oi++) {
             var pt = occ.parts[oi];
+            if (paidOff[bi] !== null && pt.date >= paidOff[bi]) continue;
             if (pt.date === cur) payPart(bi, pt.amount, pt.idx, occ.n);
             else {
               var arr = pending[pt.date];
@@ -903,6 +969,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           for (var qi = 0; qi < bills.length; qi++) {
             var qb = bills[qi];
             if (!isBillDueOnDate(qb, cd, paySet)) continue;
+            // Occurrences on/after the payoff date reserve nothing.
+            if (paidOff[qi] !== null && cd >= paidOff[qi]) continue;
             if (simSkips[qi]) { simSkips[qi] = false; continue; }
             // Skipped occurrences reserve nothing in the lookahead either.
             if (isSkipped(qb, cd, paydates)) continue;
@@ -917,6 +985,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
               for (var qo = 0; qo < qocc.parts.length; qo++) {
                 var qp = qocc.parts[qo];
                 if (qp.date <= cur || qp.date >= nextPay) continue;
+                if (paidOff[qi] !== null && qp.date >= paidOff[qi]) continue;
                 var qt = num(qb.total_debt, 0);
                 var qr = qt > 0 ? (simDebts[qi] || 0) : 999999;
                 var qdue = Math.min(qp.amount, qr);
@@ -944,6 +1013,10 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           for (var spi = 0; spi < smartPlans.length; spi++) {
             var sp = smartPlans[spi];
             if (sp.pos >= sp.targets.length || sp.targets[sp.pos] !== cur) continue;
+            if (paidOff[sp.bi] !== null && cur >= paidOff[sp.bi]) {
+              sp.remaining = 0; sp.pos = sp.targets.length; sp.feePending = 0;
+              continue;
+            }
             var isLast = (sp.pos === sp.targets.length - 1);
             var pb2 = bills[sp.bi];
             var tdebt2 = num(pb2.total_debt, 0);
@@ -1015,6 +1088,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           for (var vi = 0; vi < bills.length; vi++) {
             var vb = bills[vi];
             if ((debts[vi] || 0) > 0 && vb.snowball && vb.type === 'Expense' &&
+                !(paidOff[vi] !== null && cur >= paidOff[vi]) &&
                 Array.isArray(vb.skip_snowball_dates) && vb.skip_snowball_dates.indexOf(isoDate(cur)) >= 0) {
               snowSkipped.push(vb.name);
             }
@@ -1027,6 +1101,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           var targets = [];
           for (var vi = 0; vi < bills.length; vi++) {
             if ((debts[vi] || 0) > 0 && bills[vi].snowball && bills[vi].type === 'Expense' &&
+                !(paidOff[vi] !== null && cur >= paidOff[vi]) &&
                 !(Array.isArray(bills[vi].skip_snowball_dates) && bills[vi].skip_snowball_dates.indexOf(isoDate(cur)) >= 0)) {
               targets.push([vi, debts[vi]]);
             }
@@ -1197,6 +1272,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     normalizeAmountOverrides: normalizeAmountOverrides,
     normalizeSkipDates: normalizeSkipDates,
     normalizeSkipSnowballDates: normalizeSkipSnowballDates,
+    normalizePaidOffDate: normalizePaidOffDate,
     sortBills: sortBills,
     occurrenceParts: occurrenceParts,
     runSimulation: runSimulation, optsFromProfile: optsFromProfile, runBoth: runBoth,
@@ -1463,12 +1539,15 @@ function splitLateBadges(b) {
   if (skips.length) tip.push('skips: ' + skips.join(', '));
   var sskips = Array.isArray(b.skip_snowball_dates) ? b.skip_snowball_dates : [];
   if (sskips.length) tip.push('snowball skips: ' + sskips.join(', '));
+  var paidOff = E.normalizePaidOffDate(b.paid_off_date);
+  if (paidOff) tip.push('paid off early ' + paidOff + ' — debt ends, snowball redirects');
   if (!tip.length) return '';
   var t = esc(tip.join(' · '));
   if (n > 1) out += ' <span class="badge' + (smart ? ' smart' : '') + '" title="' + t + '">÷' + n + (smart ? '~' : '') + '</span>';
   if (b.allow_late) out += ' <span class="badge late" title="' + t + '">late</span>';
   if (skips.length) out += ' <span class="badge" title="' + t + '">⏭️×' + skips.length + '</span>';
   if (sskips.length) out += ' <span class="badge" title="' + t + '">⏭️🔥×' + sskips.length + '</span>';
+  if (paidOff) out += ' <span class="badge paidoff" title="' + t + '">🎉 Paid off</span>';
   return out;
 }
 function renderBills() {
@@ -1538,7 +1617,8 @@ var KW = [
   ['SNOWBALL:', 'var(--orange)'], ['Snowball skipped', 'var(--yellow)'], ['PAYDAY', 'var(--purple)'],
   ['Received', 'var(--teal)'], ['to savings', 'var(--teal)'], ['Swept', 'var(--teal)'],
   ['EMERGENCY PULL:', 'var(--red)'], ['ERASED!', 'var(--yellow)'],
-  ['(Already Logged)', 'var(--muted)'], ['Skipped', 'var(--yellow)'], ['Paid', '#DC143C']
+  ['(Already Logged)', 'var(--muted)'], ['PAID OFF EARLY', 'var(--yellow)'],
+  ['Skipped', 'var(--yellow)'], ['Paid', '#DC143C']
 ];
 function colorize(line) {
   var h = esc(line);
@@ -1983,6 +2063,35 @@ function renderSkipList() {
     list.appendChild(dw);
   }
 }
+// Outside-window note for the paid-off date. Display-only, never blocks
+// saving: before the forecast start the debt is already gone; after the
+// forecast end the date has no effect within this timeline.
+function renderPaidOffNote() {
+  var note = $('b_paidoff_note');
+  if (!note) return;
+  var v = $('b_paidoff').value.trim();
+  if (!v) { note.style.display = 'none'; note.textContent = ''; return; }
+  if (!validSkipDate(v)) {
+    note.style.display = '';
+    note.textContent = '⚠️ Enter a valid date (YYYY-MM-DD).';
+    return;
+  }
+  var p = P();
+  var startSerial = startSerialOf(p);
+  var endSerial = startSerial + (E.TIME_MAP[p.timeline] || 90);
+  var serial = E.parseDate(v);
+  note.style.display = '';
+  if (serial < startSerial) {
+    note.textContent = '⚠️ ' + v + ' is before the forecast start (' + E.fmtDate(startSerial, true) +
+      ') — this debt will already be gone for the whole forecast.';
+  } else if (serial >= endSerial) {
+    note.textContent = '⚠️ ' + v + ' is after the forecast ends (' + E.fmtDate(endSerial - 1, true) +
+      ') — no effect within this timeline.';
+  } else {
+    note.textContent = '🎉 Debt ends ' + E.fmtDate(serial, true) +
+      ' — no payments or snowball to it from that date; the snowball redirects to the next debt.';
+  }
+}
 function openBillModal(bill) {
   editingBill = bill || null;
   editingSkips = bill && Array.isArray(bill.skip_dates) ? E.normalizeSkipDates(bill.skip_dates) : [];
@@ -2001,10 +2110,12 @@ function openBillModal(bill) {
   $('b_late').checked = bill ? !!bill.allow_late : false;
   $('b_grace').value = bill && bill.grace_days != null ? bill.grace_days : 0;
   $('b_latefee').value = bill && bill.late_fee != null ? bill.late_fee : 0;
+  $('b_paidoff').value = bill ? (E.normalizePaidOffDate(bill.paid_off_date) || '') : '';
   updateBillModalDue(bill ? bill.due_day : 1);
   updateBillModalExtras();
   renderSkipList();
   renderSnowSkipList();
+  renderPaidOffNote();
   openModal('billModal');
 }
 function updateBillModalExtras() {
@@ -2092,10 +2203,14 @@ function saveBillModal() {
     bill.late_fee = Math.max(0, num($('b_latefee').value, 0));
     bill.skip_dates = E.normalizeSkipDates(editingSkips);
     bill.skip_snowball_dates = E.normalizeSkipSnowballDates(editingSnowSkips);
+    var poVal = $('b_paidoff').value.trim();
+    if (poVal && !validSkipDate(poVal)) { toast('Enter a valid paid-off date (YYYY-MM-DD)'); return; }
+    bill.paid_off_date = poVal ? poVal : null;
   } else {
     bill.split_parts = 1; bill.allow_late = false; bill.grace_days = 0; bill.late_fee = 0; bill.smart_split = false;
     bill.skip_dates = [];
     bill.skip_snowball_dates = [];
+    bill.paid_off_date = null;
   }
   if (!editingBill) p.bills.push(bill);
   closeModal('billModal'); saveStore(); recalc();
@@ -2187,6 +2302,11 @@ function init() {
   $('b_sskip_add').addEventListener('click', function () {
     editingSnowSkips.push(todayISO());
     renderSnowSkipList();
+  });
+  $('b_paidoff').addEventListener('change', renderPaidOffNote);
+  $('b_paidoff_clear').addEventListener('click', function () {
+    $('b_paidoff').value = '';
+    renderPaidOffNote();
   });
   $('billCancel').addEventListener('click', function () { closeModal('billModal'); });
 
