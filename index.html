@@ -278,6 +278,13 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       </div>
       <div class="rowflex" style="margin-top:8px"><button class="btn" id="b_skip_add" type="button">+ Add skip date</button></div>
     </div>
+    <div id="b_sskip_sec" style="margin-top:10px">
+      <div class="field"><label>Skip snowball (extra only, one payday per date)</label>
+        <div id="b_sskip_list" style="display:flex;flex-direction:column;gap:8px"></div>
+      </div>
+      <div id="b_sskip_warn" style="display:none;font-size:13px;color:var(--yellow);margin-top:6px"></div>
+      <div class="rowflex" style="margin-top:8px"><button class="btn" id="b_sskip_add" type="button">+ Add snowball skip date</button></div>
+    </div>
   </div>
   <div class="btnrow"><button class="btn ghost" id="billCancel">Cancel</button><button class="btn good" id="billSave">Save</button></div>
 </div></div>
@@ -576,6 +583,10 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     return out;
   }
 
+  // Snowball-skip dates use the exact same shape/rules as skip_dates, but
+  // match PAYDAY dates and only exclude the bill from the snowball extra.
+  function normalizeSkipSnowballDates(sd) { return normalizeSkipDates(sd); }
+
   // True when this bill occurrence (due on dueSerial) is skipped: its due
   // date OR its (possibly late-deferred) first payment date is in skip_dates.
   // Pure (no side effects); shared by the daily loop and the payday lookahead.
@@ -614,6 +625,8 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     if (!('smart_split' in c)) c.smart_split = false;
     if (!('skip_dates' in c)) c.skip_dates = [];
     else c.skip_dates = normalizeSkipDates(c.skip_dates);
+    if (!('skip_snowball_dates' in c)) c.skip_snowball_dates = [];
+    else c.skip_snowball_dates = normalizeSkipSnowballDates(c.skip_snowball_dates);
     if (c.freq === 'Per Check') c.due_day = 1; // due_day is meaningless for Per Check
     if (c.amount === undefined) c.amount = 0.0;
     if (c.total_debt === undefined) c.total_debt = 0.0;
@@ -994,9 +1007,27 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
             chartSav += t;
             dayLog.push(' 🏦 Target Met: $' + t.toFixed(2) + ' to savings');
           }
+          // Snowball-skip: a bill whose skip_snowball_dates contains this
+          // payday is excluded from the snowball extra entirely. Its
+          // scheduled payment is unaffected. Logged only when surplus
+          // actually reaches the snowball phase (surplus > 0 here).
+          var snowSkipped = [];
+          for (var vi = 0; vi < bills.length; vi++) {
+            var vb = bills[vi];
+            if ((debts[vi] || 0) > 0 && vb.snowball && vb.type === 'Expense' &&
+                Array.isArray(vb.skip_snowball_dates) && vb.skip_snowball_dates.indexOf(isoDate(cur)) >= 0) {
+              snowSkipped.push(vb.name);
+            }
+          }
+          if (surplus > 0) {
+            for (var si = 0; si < snowSkipped.length; si++) {
+              dayLog.push(' ⏭️ Snowball skipped: ' + snowSkipped[si]);
+            }
+          }
           var targets = [];
           for (var vi = 0; vi < bills.length; vi++) {
-            if ((debts[vi] || 0) > 0 && bills[vi].snowball && bills[vi].type === 'Expense') {
+            if ((debts[vi] || 0) > 0 && bills[vi].snowball && bills[vi].type === 'Expense' &&
+                !(Array.isArray(bills[vi].skip_snowball_dates) && bills[vi].skip_snowball_dates.indexOf(isoDate(cur)) >= 0)) {
               targets.push([vi, debts[vi]]);
             }
           }
@@ -1161,9 +1192,11 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
     isoDate: isoDate, shortDate: shortDate,
     ymd: ymd, isoWeekday: isoWeekday, actualDueDate: actualDueDate,
     isBillDueOnDate: isBillDueOnDate, generatePaydates: generatePaydates,
+    firstDateInfo: firstDateInfo,
     normalizeBills: normalizeBills, normalizeOverrides: normalizeOverrides,
     normalizeAmountOverrides: normalizeAmountOverrides,
     normalizeSkipDates: normalizeSkipDates,
+    normalizeSkipSnowballDates: normalizeSkipSnowballDates,
     sortBills: sortBills,
     occurrenceParts: occurrenceParts,
     runSimulation: runSimulation, optsFromProfile: optsFromProfile, runBoth: runBoth,
@@ -1428,11 +1461,14 @@ function splitLateBadges(b) {
   }
   var skips = Array.isArray(b.skip_dates) ? b.skip_dates : [];
   if (skips.length) tip.push('skips: ' + skips.join(', '));
+  var sskips = Array.isArray(b.skip_snowball_dates) ? b.skip_snowball_dates : [];
+  if (sskips.length) tip.push('snowball skips: ' + sskips.join(', '));
   if (!tip.length) return '';
   var t = esc(tip.join(' · '));
   if (n > 1) out += ' <span class="badge' + (smart ? ' smart' : '') + '" title="' + t + '">÷' + n + (smart ? '~' : '') + '</span>';
   if (b.allow_late) out += ' <span class="badge late" title="' + t + '">late</span>';
   if (skips.length) out += ' <span class="badge" title="' + t + '">⏭️×' + skips.length + '</span>';
+  if (sskips.length) out += ' <span class="badge" title="' + t + '">⏭️🔥×' + sskips.length + '</span>';
   return out;
 }
 function renderBills() {
@@ -1499,7 +1535,7 @@ function togglePaid(bill, toPaid, checkbox) {
 var KW = [
   ['JOB TRANSITION', 'var(--yellow)'], ['Interest Charged:', 'var(--red)'],
   ['Interest Earned:', 'var(--teal)'], ['🪣 Funded', 'var(--blue)'],
-  ['SNOWBALL:', 'var(--orange)'], ['PAYDAY', 'var(--purple)'],
+  ['SNOWBALL:', 'var(--orange)'], ['Snowball skipped', 'var(--yellow)'], ['PAYDAY', 'var(--purple)'],
   ['Received', 'var(--teal)'], ['to savings', 'var(--teal)'], ['Swept', 'var(--teal)'],
   ['EMERGENCY PULL:', 'var(--red)'], ['ERASED!', 'var(--yellow)'],
   ['(Already Logged)', 'var(--muted)'], ['Skipped', 'var(--yellow)'], ['Paid', '#DC143C']
@@ -1761,10 +1797,150 @@ document.querySelectorAll('.modal-back').forEach(function (m) {
 
 var editingBill = null; // null = new
 var editingSkips = []; // skip_dates being edited in the bill modal
+var editingSnowSkips = []; // skip_snowball_dates being edited in the bill modal
 function validSkipDate(s) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return false;
   var ds = E.parseDate(s);
   return ds !== null && E.isoDate(ds) === s;
+}
+function upcomingPaydayISOs() {
+  // Payday ISO dates for the current profile inputs (same inputs the engine uses).
+  var p = P();
+  var o = E.optsFromProfile(p, 'std');
+  var startSerial = o.simStartSerial != null ? o.simStartSerial : E.todaySerial();
+  var totalDays = E.TIME_MAP[o.timeline] || 90;
+  return E.generatePaydates(startSerial, totalDays, o.payFreq, o.nextPaydateSerial)
+    .map(function (s) { return E.isoDate(s); });
+}
+function renderSnowSkipList() {
+  var list = $('b_sskip_list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!editingSnowSkips.length) {
+    list.innerHTML = '<div style="font-size:13px;color:var(--muted)">No skipped snowball payments — every payday pays the smallest debt as usual.</div>';
+  } else {
+    editingSnowSkips.forEach(function (d, i) {
+      var row = document.createElement('div');
+      row.className = 'adjrow';
+      row.innerHTML =
+        '<input type="date" value="' + esc(d) + '" aria-label="Snowball skip date">' +
+        '<button class="btn danger" aria-label="Remove snowball skip date">✕</button>';
+      var dateIn = row.children[0], del = row.children[1];
+      dateIn.addEventListener('change', function () {
+        var nk = dateIn.value.trim();
+        if (!validSkipDate(nk)) { toast('Enter a valid date (YYYY-MM-DD)'); renderSnowSkipList(); return; }
+        editingSnowSkips[i] = nk;
+        renderSnowSkipList();
+      });
+      del.addEventListener('click', function () {
+        editingSnowSkips.splice(i, 1);
+        renderSnowSkipList();
+      });
+      list.appendChild(row);
+    });
+  }
+  // Non-payday warning: non-blocking, never blocks saving. A snowball skip
+  // only fires on a payday, so a non-payday date silently does nothing.
+  var warn = $('b_sskip_warn');
+  if (!warn) return;
+  var pds = upcomingPaydayISOs();
+  var bad = editingSnowSkips.filter(function (d) { return pds.indexOf(d) < 0; });
+  if (bad.length) {
+    var today = todayISO();
+    var next3 = pds.filter(function (d) { return d >= today; }).slice(0, 3);
+    warn.style.display = '';
+    warn.textContent = '⚠️ ' + bad.join(', ') + (bad.length > 1 ? ' are' : ' is') +
+      ' not a payday — upcoming paydays: ' + (next3.length ? next3.join(', ') : 'none in this timeline') +
+      '. A non-payday date never fires.';
+  } else {
+    warn.style.display = 'none';
+    warn.textContent = '';
+  }
+}
+function fmtMDY(serial) {
+  var p = E.ymd(serial);
+  return p[1] + '/' + p[2] + '/' + p[0];
+}
+// Bill draft currently shown in the modal, for skip-warning computation.
+function billModalDraft() {
+  var type = $('b_type').value, freq = $('b_freq').value;
+  var dueEl = $('b_due');
+  var draft = { type: type, freq: freq, due_day: 1, allow_late: false, grace_days: 0 };
+  if (dueEl) {
+    if (type === 'Bucket') { draft.freq = 'Monthly'; draft.due_day = parseInt(dueEl.value, 10) || 1; }
+    else if (freq === 'Monthly') draft.due_day = parseInt(dueEl.value, 10) || 1;
+    else if (freq === 'Weekly') draft.due_day = parseInt(dueEl.value, 10) || 1;
+    else if (freq === 'Per Check') draft.due_day = 1;
+    else draft.due_day = dueEl.value || '';
+  }
+  if (type === 'Expense') {
+    draft.allow_late = $('b_late').checked;
+    var gd = parseInt($('b_grace').value, 10);
+    draft.grace_days = isNaN(gd) || gd < 0 ? 0 : gd;
+  }
+  return draft;
+}
+// Occurrence dates for a bill draft within the profile timeline, using the
+// engine's own due-date rules. Returns { dues, matchable, paydates } (serials,
+// sorted): dues = dates the bill is due; matchable = each due date plus its
+// late-deferred first date (mirrors isSkipped's due-OR-firstDate match).
+function skipMatchableDates(draft) {
+  var p = P();
+  var totalDays = E.TIME_MAP[p.timeline] || 90;
+  var startSerial = startSerialOf(p);
+  var endSerial = startSerial + totalDays;
+  var paydates = paydaySerialsForProfile();
+  var paySet = {};
+  paydates.forEach(function (s) { paySet[s] = 1; });
+  var dues = [], matchSet = {};
+  for (var s = startSerial; s <= endSerial; s++) {
+    if (E.isBillDueOnDate(draft, s, paySet)) {
+      dues.push(s);
+      matchSet[s] = 1;
+      matchSet[E.firstDateInfo(draft, s, paydates).firstDate] = 1;
+    }
+  }
+  var matchable = Object.keys(matchSet).map(function (k) { return +k; }).sort(function (a, b) { return a - b; });
+  return { dues: dues, matchable: matchable, paydates: paydates };
+}
+// Non-matching warning for one skip date, or null when it matches an occurrence.
+// Display-only: never blocks saving.
+function skipDateWarningText(iso, matchable) {
+  var serial = E.parseDate(iso);
+  if (serial == null || matchable.indexOf(serial) >= 0) return null;
+  var after = matchable.filter(function (s) { return s > serial; }).slice(0, 3);
+  if (after.length) {
+    return 'No payment for this bill falls on ' + fmtMDY(serial) +
+      ' — upcoming payments are ' + after.map(function (s) { return E.shortDate(s); }).join(', ') +
+      '. Did you mean one of those?';
+  }
+  return 'No payment for this bill falls on ' + fmtMDY(serial) + ' within the forecast period.';
+}
+// Double-skip warning, or null: "Mark as paid" is on and a skip date matches
+// the NEXT upcoming occurrence, so the skip fires first and the paid flag
+// then skips the following occurrence — two skipped payments in a row.
+function doubleSkipWarningText(draft, skips, info) {
+  if (!$('b_paid').checked || !info.dues.length) return null;
+  var nextDue = info.dues[0];
+  var fi = E.firstDateInfo(draft, nextDue, info.paydates);
+  var hit = null;
+  skips.forEach(function (iso) {
+    var s = E.parseDate(iso);
+    if (s === nextDue || s === fi.firstDate) hit = iso;
+  });
+  if (!hit) return null;
+  var nextAfter = info.dues.length > 1 ? ' (' + E.shortDate(info.dues[1]) + ')' : '';
+  return 'Heads up: "Mark as paid" is also on — the skip on ' + fmtMDY(E.parseDate(hit)) +
+    ' fires first, then "Mark as paid" skips the NEXT payment after that' + nextAfter +
+    '. That\'s two skipped payments in a row.';
+}
+function computeSkipWarnings() {
+  var draft = billModalDraft();
+  if (draft.type !== 'Expense') return { perDate: {}, double: null };
+  var info = skipMatchableDates(draft);
+  var perDate = {};
+  editingSkips.forEach(function (iso) { perDate[iso] = skipDateWarningText(iso, info.matchable); });
+  return { perDate: perDate, double: doubleSkipWarningText(draft, editingSkips, info) };
 }
 function renderSkipList() {
   var list = $('b_skip_list');
@@ -1774,6 +1950,7 @@ function renderSkipList() {
     list.innerHTML = '<div style="font-size:13px;color:var(--muted)">No skipped payments — every occurrence pays as scheduled.</div>';
     return;
   }
+  var warns = computeSkipWarnings();
   editingSkips.forEach(function (d, i) {
     var row = document.createElement('div');
     row.className = 'adjrow';
@@ -1792,11 +1969,24 @@ function renderSkipList() {
       renderSkipList();
     });
     list.appendChild(row);
+    if (warns.perDate[d]) {
+      var w = document.createElement('div');
+      w.style.cssText = 'font-size:13px;color:var(--yellow)';
+      w.textContent = '⚠️ ' + warns.perDate[d];
+      list.appendChild(w);
+    }
   });
+  if (warns.double) {
+    var dw = document.createElement('div');
+    dw.style.cssText = 'font-size:13px;color:var(--yellow)';
+    dw.textContent = '⚠️ ' + warns.double;
+    list.appendChild(dw);
+  }
 }
 function openBillModal(bill) {
   editingBill = bill || null;
   editingSkips = bill && Array.isArray(bill.skip_dates) ? E.normalizeSkipDates(bill.skip_dates) : [];
+  editingSnowSkips = bill && Array.isArray(bill.skip_snowball_dates) ? E.normalizeSkipSnowballDates(bill.skip_snowball_dates) : [];
   $('billModalTitle').textContent = bill ? 'Edit Item' : 'Add Item';
   $('b_name').value = bill ? bill.name : 'New Item';
   $('b_type').value = bill ? bill.type : 'Expense';
@@ -1814,6 +2004,7 @@ function openBillModal(bill) {
   updateBillModalDue(bill ? bill.due_day : 1);
   updateBillModalExtras();
   renderSkipList();
+  renderSnowSkipList();
   openModal('billModal');
 }
 function updateBillModalExtras() {
@@ -1856,6 +2047,10 @@ function updateBillModalDue(curVal) {
       $('b_due').value = curVal || '';
     }
   }
+  // Recompute skip warnings when the due value changes (element is recreated
+  // on every call, so attaching fresh here is safe).
+  var de = $('b_due');
+  if (de && !de.disabled) de.addEventListener('change', renderSkipList);
 }
 function saveBillModal() {
   var p = P();
@@ -1896,9 +2091,11 @@ function saveBillModal() {
     bill.grace_days = isNaN(gd) || gd < 0 ? 0 : gd;
     bill.late_fee = Math.max(0, num($('b_latefee').value, 0));
     bill.skip_dates = E.normalizeSkipDates(editingSkips);
+    bill.skip_snowball_dates = E.normalizeSkipSnowballDates(editingSnowSkips);
   } else {
     bill.split_parts = 1; bill.allow_late = false; bill.grace_days = 0; bill.late_fee = 0; bill.smart_split = false;
     bill.skip_dates = [];
+    bill.skip_snowball_dates = [];
   }
   if (!editingBill) p.bills.push(bill);
   closeModal('billModal'); saveStore(); recalc();
@@ -1976,14 +2173,20 @@ function init() {
   });
 
   $('addBillBtn').addEventListener('click', function () { openBillModal(null); });
-  $('b_type').addEventListener('change', function () { updateBillModalDue(1); updateBillModalExtras(); });
-  $('b_freq').addEventListener('change', function () { updateBillModalDue(1); });
-  $('b_late').addEventListener('change', updateBillModalExtras);
+  $('b_type').addEventListener('change', function () { updateBillModalDue(1); updateBillModalExtras(); renderSkipList(); });
+  $('b_freq').addEventListener('change', function () { updateBillModalDue(1); renderSkipList(); });
+  $('b_late').addEventListener('change', function () { updateBillModalExtras(); renderSkipList(); });
+  $('b_paid').addEventListener('change', renderSkipList);
+  $('b_grace').addEventListener('input', renderSkipList);
   $('b_split').addEventListener('input', updateBillModalExtras);
   $('billSave').addEventListener('click', saveBillModal);
   $('b_skip_add').addEventListener('click', function () {
     editingSkips.push(todayISO());
     renderSkipList();
+  });
+  $('b_sskip_add').addEventListener('click', function () {
+    editingSnowSkips.push(todayISO());
+    renderSnowSkipList();
   });
   $('billCancel').addEventListener('click', function () { closeModal('billModal'); });
 
