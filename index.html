@@ -287,13 +287,13 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       <div class="rowflex" style="margin-top:8px"><button class="btn" id="b_sskip_add" type="button">+ Add snowball skip date</button></div>
     </div>
     <div id="b_paidoff_sec" style="margin-top:10px">
-      <div class="field"><label>Paid off early on (debt ends, snowball redirects)</label>
+      <div class="field"><label>Paid off early on (debt ends that day)</label>
         <div class="adjrow">
           <input type="date" id="b_paidoff" aria-label="Paid off early date">
           <button class="btn" id="b_paidoff_clear" type="button">Clear</button>
         </div>
       </div>
-      <div style="font-size:13px;color:var(--muted)">Already paid in real life — no money leaves checking on this date. Scheduled payments and snowball extras to this debt stop from that date, and the snowball moves to the next debt.</div>
+      <div style="font-size:13px;color:var(--muted)">Already paid in real life — no money leaves checking on this date. That date itself still runs as planned (its payment and snowball included); payments and snowball extras to this debt stop after it, and the snowball redirects to the next debt starting with the next paycheck.</div>
       <div id="b_paidoff_note" style="display:none;font-size:13px;color:var(--yellow);margin-top:6px"></div>
     </div>
   </div>
@@ -756,18 +756,11 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
         acted = true;
       }
 
-      // Paid off early: an EXTERNAL payoff (already paid in real life), so
-      // no checking deduction — the remaining debt simply ends today.
-      // Processed before interest accrual (none accrues on/after this date)
-      // and before any payday allocation (snowball redirects same-check).
-      for (var poi = 0; poi < bills.length; poi++) {
-        if (paidOff[poi] !== null && paidOff[poi] === cur) {
-          debts[poi] = 0;
-          if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
-          dayLog.push(' 🎉 ' + bills[poi].name + ' PAID OFF EARLY');
-          acted = true;
-        }
-      }
+      // Paid off early is processed at END of day (below, after payday
+      // allocation): everything on the payoff date itself — interest,
+      // scheduled payments, that check's snowball — happens as if there
+      // were no payoff, because that pay period was already committed.
+      // The redirect starts with the first payday after the payoff date.
 
       for (var di = 0; di < bills.length; di++) {
         var db = bills[di];
@@ -821,8 +814,9 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       // Pay one scheduled bill part (shared by same-day occurrences and carried-over parts).
       // With defaults (n=1) this reproduces the original single-payment path exactly.
       var payPart = function (bi, amount, idx, n) {
-        // Split parts scheduled on/after the payoff date are suppressed.
-        if (paidOff[bi] !== null && cur >= paidOff[bi]) return;
+        // Split parts scheduled after the payoff date are suppressed
+        // (a part ON the payoff date still fires — payoff is end-of-day).
+        if (paidOff[bi] !== null && cur > paidOff[bi]) return;
         var pb = bills[bi];
         var tdebt = num(pb.total_debt, 0);
         var rem = tdebt > 0 ? (debts[bi] || 0) : 999999;
@@ -852,18 +846,19 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
       for (var bi = 0; bi < bills.length; bi++) {
         var bill = bills[bi];
         if (!isBillDueOnDate(bill, cur, paySet)) continue;
-        // Paid off early: no occurrences on/after the payoff date (one due
-        // ON it is replaced by the payoff). An occurrence due before it but
-        // whose first payment would land on/after it (late deferral, or a
-        // smart split with no installment before it) is suppressed whole.
+        // Paid off early (end-of-day): no occurrences after the payoff
+        // date; one due ON it fires normally. An occurrence due on/before
+        // it but whose first payment would land after it (late deferral,
+        // or a smart split with no installment on/before it) is
+        // suppressed whole.
         if (paidOff[bi] !== null) {
-          if (cur >= paidOff[bi]) continue;
-          if (firstDateInfo(bill, cur, paydates).firstDate >= paidOff[bi]) continue;
+          if (cur > paidOff[bi]) continue;
+          if (firstDateInfo(bill, cur, paydates).firstDate > paidOff[bi]) continue;
           if (isSmartSplit(bill)) {
             var poTargets = smartSchedule(bill, cur, paydates).targets;
             var poAnyBefore = false;
             for (var pot = 0; pot < poTargets.length; pot++) {
-              if (poTargets[pot] < paidOff[bi]) { poAnyBefore = true; break; }
+              if (poTargets[pot] <= paidOff[bi]) { poAnyBefore = true; break; }
             }
             if (poTargets.length && !poAnyBefore) continue;
           }
@@ -937,7 +932,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           }
           for (var oi = 0; oi < occ.parts.length; oi++) {
             var pt = occ.parts[oi];
-            if (paidOff[bi] !== null && pt.date >= paidOff[bi]) continue;
+            if (paidOff[bi] !== null && pt.date > paidOff[bi]) continue;
             if (pt.date === cur) payPart(bi, pt.amount, pt.idx, occ.n);
             else {
               var arr = pending[pt.date];
@@ -969,8 +964,11 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           for (var qi = 0; qi < bills.length; qi++) {
             var qb = bills[qi];
             if (!isBillDueOnDate(qb, cd, paySet)) continue;
-            // Occurrences on/after the payoff date reserve nothing.
-            if (paidOff[qi] !== null && cd >= paidOff[qi]) continue;
+            // Occurrences after the payoff date reserve nothing — except
+            // on the payoff-date payday itself, whose lookahead ignores
+            // the payoff entirely (that check allocates exactly as if
+            // there were no payoff; the period was already committed).
+            if (paidOff[qi] !== null && cur !== paidOff[qi] && cd > paidOff[qi]) continue;
             if (simSkips[qi]) { simSkips[qi] = false; continue; }
             // Skipped occurrences reserve nothing in the lookahead either.
             if (isSkipped(qb, cd, paydates)) continue;
@@ -985,7 +983,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
               for (var qo = 0; qo < qocc.parts.length; qo++) {
                 var qp = qocc.parts[qo];
                 if (qp.date <= cur || qp.date >= nextPay) continue;
-                if (paidOff[qi] !== null && qp.date >= paidOff[qi]) continue;
+                if (paidOff[qi] !== null && cur !== paidOff[qi] && qp.date > paidOff[qi]) continue;
                 var qt = num(qb.total_debt, 0);
                 var qr = qt > 0 ? (simDebts[qi] || 0) : 999999;
                 var qdue = Math.min(qp.amount, qr);
@@ -1013,7 +1011,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           for (var spi = 0; spi < smartPlans.length; spi++) {
             var sp = smartPlans[spi];
             if (sp.pos >= sp.targets.length || sp.targets[sp.pos] !== cur) continue;
-            if (paidOff[sp.bi] !== null && cur >= paidOff[sp.bi]) {
+            if (paidOff[sp.bi] !== null && cur > paidOff[sp.bi]) {
               sp.remaining = 0; sp.pos = sp.targets.length; sp.feePending = 0;
               continue;
             }
@@ -1088,7 +1086,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           for (var vi = 0; vi < bills.length; vi++) {
             var vb = bills[vi];
             if ((debts[vi] || 0) > 0 && vb.snowball && vb.type === 'Expense' &&
-                !(paidOff[vi] !== null && cur >= paidOff[vi]) &&
+                !(paidOff[vi] !== null && cur > paidOff[vi]) &&
                 Array.isArray(vb.skip_snowball_dates) && vb.skip_snowball_dates.indexOf(isoDate(cur)) >= 0) {
               snowSkipped.push(vb.name);
             }
@@ -1101,7 +1099,7 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
           var targets = [];
           for (var vi = 0; vi < bills.length; vi++) {
             if ((debts[vi] || 0) > 0 && bills[vi].snowball && bills[vi].type === 'Expense' &&
-                !(paidOff[vi] !== null && cur >= paidOff[vi]) &&
+                !(paidOff[vi] !== null && cur > paidOff[vi]) &&
                 !(Array.isArray(bills[vi].skip_snowball_dates) && bills[vi].skip_snowball_dates.indexOf(isoDate(cur)) >= 0)) {
               targets.push([vi, debts[vi]]);
             }
@@ -1129,6 +1127,26 @@ footer .btnrow { display:flex; gap:8px; flex-wrap:wrap;}
             dayLog.push(' 💵 Swept $' + surplus.toFixed(2) + ' to savings');
           }
         }
+      }
+
+      // Paid off early, end of day: an EXTERNAL payoff (already paid in
+      // real life), so no checking deduction — the remaining debt simply
+      // ends tonight. Everything today already ran as if there were no
+      // payoff; from tomorrow there are no occurrences, parts, snowball
+      // extras, or interest for this bill.
+      var poLines = [];
+      for (var poi = 0; poi < bills.length; poi++) {
+        if (paidOff[poi] !== null && paidOff[poi] === cur) {
+          debts[poi] = 0;
+          poLines.push(' 🎉 ' + bills[poi].name + ' PAID OFF EARLY');
+        }
+      }
+      if (poLines.length) {
+        if (!acted) dayLog.push('\n' + fmtDate(cur, true) + ':');
+        // Keep the payoff line right under the date heading, where it is
+        // most visible, even though the payoff lands at end of day.
+        Array.prototype.splice.apply(dayLog, [1, 0].concat(poLines));
+        acted = true;
       }
 
       if (acted) {
@@ -1540,7 +1558,7 @@ function splitLateBadges(b) {
   var sskips = Array.isArray(b.skip_snowball_dates) ? b.skip_snowball_dates : [];
   if (sskips.length) tip.push('snowball skips: ' + sskips.join(', '));
   var paidOff = E.normalizePaidOffDate(b.paid_off_date);
-  if (paidOff) tip.push('paid off early ' + paidOff + ' — debt ends, snowball redirects');
+  if (paidOff) tip.push('paid off early ' + paidOff + ' — debt ends that day, snowball redirects from the next paycheck');
   if (!tip.length) return '';
   var t = esc(tip.join(' · '));
   if (n > 1) out += ' <span class="badge' + (smart ? ' smart' : '') + '" title="' + t + '">÷' + n + (smart ? '~' : '') + '</span>';
@@ -2088,8 +2106,8 @@ function renderPaidOffNote() {
     note.textContent = '⚠️ ' + v + ' is after the forecast ends (' + E.fmtDate(endSerial - 1, true) +
       ') — no effect within this timeline.';
   } else {
-    note.textContent = '🎉 Debt ends ' + E.fmtDate(serial, true) +
-      ' — no payments or snowball to it from that date; the snowball redirects to the next debt.';
+    note.textContent = '🎉 Debt ends at the end of ' + E.fmtDate(serial, true) +
+      ' — that day still runs as planned; no payments or snowball to it after, and the snowball redirects starting with the next paycheck.';
   }
 }
 function openBillModal(bill) {
